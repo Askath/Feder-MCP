@@ -125,7 +125,7 @@ function registerTool<Input extends z.ZodRawShape, Output extends z.ZodRawShape 
     outputSchema?: Output;
     annotations: ToolAnnotations;
   },
-  handler: (args: z.output<z.ZodObject<Input>>) => CallToolResult | Promise<CallToolResult>,
+  handler: (args: z.output<z.ZodObject<Input>>) => CallToolResult | (() => Promise<CallToolResult>),
 ) {
   const inputSchema = z.strictObject(config.inputSchema);
   server.registerTool<Output, typeof inputSchema>(
@@ -136,9 +136,13 @@ function registerTool<Input extends z.ZodRawShape, Output extends z.ZodRawShape 
         if (explicit === undefined) requireLocalProfile(libraryFolder);
         if (readOnly && config.annotations.readOnlyHint !== true)
           throw Error('SCOPE_DENIED: Read-only connection');
-        // Reject a long-lived connection whose on-disk schema has changed.
-        library.libraryVersion();
-        return await handler(args);
+        // A restored library can reuse internal IDs. Resolve access and perform
+        // SQL in one snapshot. File tools defer their I/O until after commit.
+        const result = library.transaction(
+          () => handler(args),
+          config.annotations.readOnlyHint !== true,
+        );
+        return typeof result === 'function' ? await result() : result;
       } catch (error) {
         return toolError(error);
       }
@@ -149,6 +153,11 @@ function summary(note: NoteSummary) {
   return {
     projectId: library.publicProjectId(note.projectId),
     noteId: library.publicNoteId(note.id),
+    ...fields(note),
+  };
+}
+function fields(note: NoteSummary) {
+  return {
     folderId: note.notebookId === note.projectId ? null : note.notebookId,
     title: note.title,
     revision: note.revision,
@@ -490,18 +499,22 @@ registerTool(
     description: 'Read an existing note-owned PNG or JPEG using the ID from attachment/<id>.',
     inputSchema: { ...reference, imageId: z.uuid() },
   },
-  async ({ projectId, noteId, imageId }) => {
+  ({ projectId, noteId, imageId }) => {
     const project = resolveProject(projectId);
-    const image = await library.readImage(project, resolveNote(project, noteId), imageId);
-    if (!image) throw Error('IMAGE_NOT_FOUND: Image not found in note');
-    return {
-      content: [
-        {
-          type: 'image' as const,
-          mimeType: String(image.mime),
-          data: image.bytes.toString('base64'),
-        },
-      ],
+    // The ownership check runs synchronously before readImage awaits disk I/O.
+    const pending = library.readImage(project, resolveNote(project, noteId), imageId);
+    return async () => {
+      const image = await pending;
+      if (!image) throw Error('IMAGE_NOT_FOUND: Image not found in note');
+      return {
+        content: [
+          {
+            type: 'image' as const,
+            mimeType: String(image.mime),
+            data: image.bytes.toString('base64'),
+          },
+        ],
+      };
     };
   },
 );
@@ -524,33 +537,36 @@ registerTool(
       filePath: z.string().min(1).optional(),
     },
   },
-  async ({ projectId, noteId, expectedRevision, alt, data, filePath }) => {
+  ({ projectId, noteId, expectedRevision, alt, data, filePath }) => {
     const project = resolveProject(projectId);
     const id = resolveNote(project, noteId);
-    if ((data === undefined) === (filePath === undefined))
-      throw Error('INVALID_IMAGE_INPUT: Supply exactly one of data or filePath');
-    const bytes =
-      filePath !== undefined
-        ? await readAttachmentFile(filePath, fileRoots)
-        : Buffer.from(data!, 'base64');
-    let mime: ReturnType<typeof validateImage>;
-    try {
-      mime = validateImage(bytes);
-    } catch {
-      throw Error(
-        'INVALID_IMAGE: Expected a valid PNG or JPEG image within size and dimension limits',
-      );
-    }
-    return full(
-      await library.appendImage(
+    return async () => {
+      if ((data === undefined) === (filePath === undefined))
+        throw Error('INVALID_IMAGE_INPUT: Supply exactly one of data or filePath');
+      const bytes =
+        filePath !== undefined
+          ? await readAttachmentFile(filePath, fileRoots)
+          : Buffer.from(data!, 'base64');
+      let mime: ReturnType<typeof validateImage>;
+      try {
+        mime = validateImage(bytes);
+      } catch {
+        throw Error(
+          'INVALID_IMAGE: Expected a valid PNG or JPEG image within size and dimension limits',
+        );
+      }
+      if (explicit === undefined) requireLocalProfile(libraryFolder);
+      const saved = await library.appendImage(
         project,
         id,
         expectedRevision,
         bytes,
         mime,
         alt.replace(/[\\[\]]/g, '\\$&'),
-      ),
-    );
+        { projectId, noteId },
+      );
+      return response({ projectId, noteId, ...fields(saved), markdown: saved.markdown });
+    };
   },
 );
 server.server.onclose = () => library.close();
