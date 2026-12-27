@@ -18,7 +18,7 @@ For JSON clients set these values in the server's `env` object. Scoped clients c
 
 [Feder-MCP](https://github.com/Askath/Feder-MCP) runs independently with Git,
 Node.js 24.12+ or 26 and pnpm. It supports Feder desktop libraries at schema
-version 1, tested with Feder revision `3615c95`. For older libraries, back up
+version 1, tested with Feder revision `42fa420`. For older libraries, back up
 the entire library folder and launch the matching desktop app first. Do not
 open a newer schema with this server. During installation, the service installer
 extracts the storage implementation and shared types from a pinned Feder
