@@ -498,11 +498,16 @@ test('scoped read-only connections cannot discover or modify unrelated projects'
   const projectId = desktop.publicProjectId(project.id);
   const other = desktop.publicProjectId('default');
   const note = desktop.createNote('default', 'Private', 'Private text');
+  const visible = desktop.createNote(project.id, 'Visible', 'Privacy guide');
   const client = await connectClient(undefined, {
     FEDER_ALLOWED_PROJECTS: projectId,
     FEDER_READ_ONLY: '1',
   });
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
+  const hits = await call('search_notes', { projectId, query: 'PRIV' });
+  assert.equal(hits.structuredContent.items.length, 1);
+  assert.equal(hits.structuredContent.items[0].noteId, desktop.publicNoteId(visible.id));
+  assert.equal(hits.structuredContent.items[0].excerpt, 'Privacy guide');
   const listed = await call('list_projects');
   assert.deepEqual(JSON.parse(listed.content[0].text), [{ projectId, name: project.name }]);
   assert.ok(
@@ -852,6 +857,9 @@ test('automatic SQLite discovery stops on a cloud switch, explicit folders still
   writeFileSync(profile, '{');
   assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
   writeFileSync(profile, JSON.stringify({ remote: false }));
+  assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
+  await assert.rejects(automatic('list_projects'), /LOCAL_LIBRARY_REQUIRED/);
+  writeFileSync(profile, JSON.stringify({ remote: false, url: '' }));
   assert.ok((await automatic('list_projects')).length);
   writeFileSync(join(folder, 'cloud-session.json'), JSON.stringify({ pid: process.pid }));
   assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);

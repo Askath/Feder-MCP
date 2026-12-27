@@ -41,7 +41,11 @@ export function requireLocalProfile(folder, env = process.env) {
   }
   const session = profile('cloud-session.json');
   const saved = profile('library-connection.json');
-  if (saved === undefined ? !env.FEDER_LIBRARY_URL : saved?.remote === false) {
+  const local =
+    saved === undefined
+      ? !env.FEDER_LIBRARY_URL
+      : saved?.remote === false && typeof saved.url === 'string';
+  if (local) {
     if (session === undefined) return;
     if (Number.isSafeInteger(session?.pid) && session.pid > 0) {
       try {
