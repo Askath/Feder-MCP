@@ -247,6 +247,23 @@ Save the returned reference. Review and save your edits in Feder before approvin
 the work. In a later session, pass the same reference with “Resume” to continue
 from the first unfinished phase.
 
+The plan’s YAML carries one status tag alongside your other tags. For example,
+`tags: [search, "status:draft"]` becomes `tags: [search, "status:active"]`
+after explicit approval. A pause sets `status:paused`. Completed work uses
+`status:completed`, and an explicit decision to stop uses `status:abandoned`.
+Keep the approved scope, phase checkboxes, checks and next action in the body.
+An existing status never grants permission to implement.
+
+Find paused plans with `search_library` using a tag filter.
+
+```json
+{ "projectIds": ["p7e63b0a829fc"], "tag": "status:paused" }
+```
+
+Older plans with a standalone `State:` line under **Status** are still readable.
+On the next authorized edit the skill moves that value into the task’s tags.
+It asks before resolving conflicting states.
+
 The [two-session walkthrough](https://github.com/Askath/Feder-MCP/blob/main/.agents/skills/fill-out-template/walkthrough.md)
 shows the expected note changes. Existing libraries keep their customized
 templates. The skill adds missing progress fields to the task itself.

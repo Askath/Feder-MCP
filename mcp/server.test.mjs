@@ -155,6 +155,9 @@ test('fill-out-template can resume a reviewed search plan by reference alone', a
   const metadata = parse(skill.split('---')[1]);
   assert.equal(metadata.name, 'fill-out-template');
   assert.ok(metadata.description);
+  for (const state of ['draft', 'active', 'paused', 'abandoned', 'completed']) {
+    assert.ok(skill.includes('status:' + state), state);
+  }
   const { desktop, project, connect } = setup(t);
   const agent = await connect();
   const { projectId } = (await agent('list_projects')).find((p) => p.name === project.name);
@@ -180,13 +183,16 @@ test('fill-out-template can resume a reviewed search plan by reference alone', a
     '## Source\nopen-note-dialog.ts\n' + context.markdown + '\nSelection uses requestedIndex.',
   );
   const draft =
-    rough.markdown +
+    rough.markdown.replace('tags: [search]', 'tags: [search, "status:draft"]') +
     `\n\n## Related notes\n[Exploration](feder://${projectId}/${findings.noteId})\n\n` +
-    plan.markdown.slice(plan.markdown.indexOf('## Status'), plan.markdown.indexOf('## Outcome'));
+    plan.markdown
+      .slice(plan.markdown.indexOf('## Status'), plan.markdown.indexOf('## Outcome'))
+      .replace(/^(?:State: draft|> .*)\r?\n/gm, '');
   const save = (call, note, markdown) =>
     call('update_note', { ...ref, expectedRevision: note.revision, markdown });
   const review = await save(agent, rough, draft);
-  assert.match(review.markdown, /State: draft/);
+  assert.deepEqual(review.tags, ['search', 'status:draft']);
+  assert.doesNotMatch(review.markdown, /^State:/m);
   const edited = review.markdown.replace('Phase 2', 'Phase 2 — Preserve keyboard focus');
   const local = desktop.saveNote({
     projectId: project.id,
@@ -200,37 +206,53 @@ test('fill-out-template can resume a reviewed search plan by reference alone', a
     agent,
     approved,
     approved.markdown
-      .replace('State: draft', 'State: active')
+      .replace('status:draft', 'status:active')
       .replace(
         'Approval and agreed scope',
         `Approved revision ${approved.revision} — retain selection and focus`,
       ),
   );
+  assert.deepEqual(active.tags, ['search', 'status:active']);
   await save(
     agent,
     active,
     active.markdown
-      .replace('State: active', 'State: paused')
+      .replace('status:active', 'status:paused')
       .replace('- [ ] **Phase 1**', '- [x] **Phase 1** Selection test passed.'),
   );
   const fresh = await connect();
+  const byTag = async (tag) =>
+    (await fresh('search_library', { projectIds: [projectId], tag })).notes.map((n) => n.noteId);
+  assert.deepEqual(await byTag('status:paused'), [ref.noteId]);
+  assert.deepEqual(await byTag('status:active'), []);
   const paused = await fresh('read_note', ref);
+  assert.deepEqual(paused.tags, ['search', 'status:paused']);
   const next = paused.markdown.split('\n').find((line) => line.startsWith('- [ ] **Phase'));
   assert.match(next, /Phase 2 — Preserve keyboard focus/);
   const resumed = await save(
     fresh,
     paused,
-    paused.markdown.replace('State: paused', 'State: active'),
+    paused.markdown.replace('status:paused', 'status:active'),
   );
   const done = await save(
     fresh,
     resumed,
     resumed.markdown
-      .replace('State: active', 'State: completed')
+      .replace('status:active', 'status:completed')
       .replace(next, next.replace('[ ]', '[x]')) +
       '\n## Outcome\nSelection retained. Focus check passed. No deviations or remaining work.',
   );
-  assert.ok(done.markdown.startsWith(rough.markdown));
+  assert.deepEqual(done.tags, ['search', 'status:completed']);
+  assert.deepEqual(await byTag('status:paused'), []);
+  assert.deepEqual(await byTag('status:completed'), [ref.noteId]);
+  assert.ok(
+    done.markdown.startsWith(
+      rough.markdown.replace('tags: [search]', 'tags: [search, "status:completed"]'),
+    ),
+  );
+  assert.ok(
+    done.markdown.includes(`Approved revision ${approved.revision} — retain selection and focus`),
+  );
   assert.equal(done.noteId, rough.noteId);
   assert.match(done.markdown, /\[x\] \*\*Phase 2 — Preserve keyboard focus/);
   assert.equal(done.markdown.match(/Selection test passed/g)?.length, 1);
@@ -239,6 +261,42 @@ test('fill-out-template can resume a reviewed search plan by reference alone', a
   assert.deepEqual(await fresh('read_note', { projectId, noteId: bug.noteId }), bug);
   assert.deepEqual(await template('Implementation plan'), plan);
   assert.equal((await fresh('list_notes', { projectId })).length, 3);
+});
+
+test('migrates a legacy plan status and keeps approval and other tags in one revision', async (t) => {
+  const { connect, project } = setup(t);
+  const agent = await connect();
+  const { projectId } = (await agent('list_projects')).find((p) => p.name === project.name);
+  const approval = 'Approved revision 4 — keep selection';
+  const note = await agent('create_note', {
+    projectId,
+    title: 'Legacy plan',
+    markdown: '---\ntags: [ux, design] # preserve\n---\n## Status\nState: paused\n' + approval,
+  });
+  const migrated = await agent('patch_note', {
+    projectId,
+    noteId: note.noteId,
+    expectedRevision: note.revision,
+    edits: [
+      { find: 'tags: [ux, design]', replacement: 'tags: [ux, design, "status:paused"]' },
+      { find: '## Status\nState: paused\n', replacement: '## Status\n' },
+    ],
+  });
+  assert.equal(migrated.revision, note.revision + 1);
+  assert.deepEqual(migrated.tags, ['ux', 'design', 'status:paused']);
+  assert.ok(migrated.markdown.includes('# preserve'));
+  assert.ok(migrated.markdown.endsWith('## Status\n' + approval));
+  const stopped = await agent('patch_note', {
+    projectId,
+    noteId: note.noteId,
+    expectedRevision: migrated.revision,
+    edits: [
+      { find: '"status:paused"', replacement: '"status:abandoned"' },
+      { find: approval, replacement: approval + '\n## Outcome\nDeveloper cancelled this task.' },
+    ],
+  });
+  assert.deepEqual(stopped.tags, ['ux', 'design', 'status:abandoned']);
+  assert.ok(stopped.markdown.includes(approval));
 });
 
 test('Feder skills cover the advertised MCP tools and keep discovery read-only', async (t) => {
