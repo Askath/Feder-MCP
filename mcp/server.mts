@@ -1,4 +1,4 @@
-import { resolveLibraryFolder } from './library-folder.mjs';
+import { requireLocalProfile, resolveLibraryFolder } from './library-folder.mjs';
 import { attachmentRoots, readAttachmentFile } from './attachment-file.mts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
@@ -20,7 +20,9 @@ if (mode !== undefined && mode !== '0' && mode !== '1')
   throw Error('FEDER_READ_ONLY must be 0 or 1');
 const readOnly = mode === '1';
 const fileRoots = attachmentRoots(process.env['FEDER_ATTACHMENT_ROOTS']);
-const library = openLibrary(resolveLibraryFolder(process.argv[2]), { readOnly });
+const explicit = process.argv[2];
+const libraryFolder = resolveLibraryFolder(explicit);
+const library = openLibrary(libraryFolder, { readOnly });
 const sessionId = randomUUID();
 const server = new McpServer({ name: 'feder', version: '1.0.0' }, { maxToolInputElements: 512 });
 const scope = { projectId: z.string().regex(/^p[a-f0-9]{12}$/) };
@@ -81,7 +83,7 @@ function resolveNote(projectId: string, noteId: string) {
 function toolError(error: unknown): CallToolResult {
   const raw = error instanceof Error ? error.message : '';
   const known =
-    /^(SCOPE_DENIED|REVISION_CONFLICT|INVALID_PATCH|AMBIGUOUS_MATCH|IMAGE_NOT_FOUND|INVALID_IMAGE|INVALID_IMAGE_INPUT|FILE_ACCESS_DENIED|PAGINATION_CHANGED): (.+)$/.exec(
+    /^(LOCAL_LIBRARY_REQUIRED|SCOPE_DENIED|REVISION_CONFLICT|INVALID_PATCH|AMBIGUOUS_MATCH|IMAGE_NOT_FOUND|INVALID_IMAGE|INVALID_IMAGE_INPUT|FILE_ACCESS_DENIED|PAGINATION_CHANGED): (.+)$/.exec(
       raw,
     );
   let code = known?.[1] ?? 'INTERNAL_ERROR';
@@ -131,6 +133,7 @@ function registerTool<Input extends z.ZodRawShape, Output extends z.ZodRawShape 
     { ...config, inputSchema },
     async (args) => {
       try {
+        if (explicit === undefined) requireLocalProfile(libraryFolder);
         if (readOnly && config.annotations.readOnlyHint !== true)
           throw Error('SCOPE_DENIED: Read-only connection');
         // Reject a long-lived connection whose on-disk schema has changed.

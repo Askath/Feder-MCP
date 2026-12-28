@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,11 +14,44 @@ export function resolveLibraryFolder(override, appData = appDataPath()) {
     override === undefined ? [join(appData, 'Feder'), join(appData, 'noteeditor')] : [override];
   for (const folder of folders) {
     if (!folder) continue;
-    const db = statSync(join(folder, 'notes.sqlite'), { throwIfNoEntry: false });
-    if (db?.isFile()) return folder;
+    const db = statSync(join(folder, 'notes.sqlite'), {
+      throwIfNoEntry: false,
+    });
+    if (db?.isFile()) {
+      if (override === undefined) requireLocalProfile(folder);
+      return folder;
+    }
     if (db) break;
   }
   throw new Error(
     `No Feder notes.sqlite file found in ${folders.join(' or ')}. Open Feder and pass the folder shown by File → Open Database Folder after server.mts.`,
+  );
+}
+
+// A running client can outlive a desktop switch. Recheck before every tool,
+// including reads, and fail closed on unreadable or incomplete configuration.
+export function requireLocalProfile(folder, env = process.env) {
+  function profile(name) {
+    try {
+      return JSON.parse(readFileSync(join(folder, name), 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') return undefined;
+      return null;
+    }
+  }
+  const session = profile('cloud-session.json');
+  const saved = profile('library-connection.json');
+  if (saved === undefined ? !env.FEDER_LIBRARY_URL : saved?.remote === false) {
+    if (session === undefined) return;
+    if (Number.isSafeInteger(session?.pid) && session.pid > 0) {
+      try {
+        process.kill(session.pid, 0);
+      } catch (error) {
+        if (error.code === 'ESRCH') return;
+      }
+    }
+  }
+  throw Error(
+    'LOCAL_LIBRARY_REQUIRED: Feder MCP uses local SQLite. Switch Feder to Local or pass an explicit SQLite folder to the server.',
   );
 }

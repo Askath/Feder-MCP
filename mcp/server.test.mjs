@@ -826,3 +826,57 @@ test(
     }
   },
 );
+
+test('automatic SQLite discovery stops on a cloud switch, explicit folders still work', async (t) => {
+  const { connect } = setup(t);
+  const home = mkdtempSync(join(tmpdir(), 'feder-cloud-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: home,
+    XDG_CONFIG_HOME: home,
+  };
+  const base = process.platform === 'darwin' ? join(home, 'Library', 'Application Support') : home;
+  const folder = join(base, 'Feder');
+  mkdirSync(folder, { recursive: true });
+  openLibrary(folder).close();
+  const automatic = await connect([], env);
+  const profile = join(folder, 'library-connection.json');
+  writeFileSync(profile, JSON.stringify({ remote: true, url: 'https://example.org' }));
+  const { resolveLibraryFolder } = await import('./library-folder.mjs');
+  assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
+  await assert.rejects(automatic('list_projects'), /LOCAL_LIBRARY_REQUIRED/);
+  const explicit = await connect([folder], env);
+  assert.ok((await explicit('list_projects')).length);
+  writeFileSync(profile, '{');
+  assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
+  writeFileSync(profile, JSON.stringify({ remote: false }));
+  assert.ok((await automatic('list_projects')).length);
+  writeFileSync(join(folder, 'cloud-session.json'), JSON.stringify({ pid: process.pid }));
+  assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
+});
+
+test('a live MCP client must reread restored notes before editing', async (t) => {
+  const { desktop, project, connect } = setup(t);
+  const call = await connect();
+  const projectId = (await call('list_projects')).find((p) => p.name === project.name).projectId;
+  const note = await call('create_note', { projectId, title: 'Review', markdown: 'Version one' });
+  const ref = { projectId, noteId: note.noteId };
+  const out = mkdtempSync(join(tmpdir(), 'feder-safe-copy-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const snapshot = await desktop.exportLibrary(out);
+  const before = await call('update_note', {
+    ...ref,
+    expectedRevision: note.revision,
+    markdown: note.markdown + ' edits',
+  });
+  assert.equal(await desktop.restoreLibrary(snapshot), true);
+  await assert.rejects(
+    call('update_note', { ...ref, expectedRevision: before.revision, markdown: before.markdown }),
+    /REVISION_CONFLICT/,
+  );
+  const current = await call('read_note', ref);
+  assert.ok(current.revision > before.revision);
+  assert.equal(current.markdown, note.markdown);
+});
