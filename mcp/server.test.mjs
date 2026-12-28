@@ -498,11 +498,16 @@ test('scoped read-only connections cannot discover or modify unrelated projects'
   const projectId = desktop.publicProjectId(project.id);
   const other = desktop.publicProjectId('default');
   const note = desktop.createNote('default', 'Private', 'Private text');
+  const visible = desktop.createNote(project.id, 'Visible', 'Privacy guide');
   const client = await connectClient(undefined, {
     FEDER_ALLOWED_PROJECTS: projectId,
     FEDER_READ_ONLY: '1',
   });
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
+  const hits = await call('search_notes', { projectId, query: 'PRIV' });
+  assert.equal(hits.structuredContent.items.length, 1);
+  assert.equal(hits.structuredContent.items[0].noteId, desktop.publicNoteId(visible.id));
+  assert.equal(hits.structuredContent.items[0].excerpt, 'Privacy guide');
   const listed = await call('list_projects');
   assert.deepEqual(JSON.parse(listed.content[0].text), [{ projectId, name: project.name }]);
   assert.ok(
@@ -852,6 +857,9 @@ test('automatic SQLite discovery stops on a cloud switch, explicit folders still
   writeFileSync(profile, '{');
   assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
   writeFileSync(profile, JSON.stringify({ remote: false }));
+  assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
+  await assert.rejects(automatic('list_projects'), /LOCAL_LIBRARY_REQUIRED/);
+  writeFileSync(profile, JSON.stringify({ remote: false, url: '' }));
   assert.ok((await automatic('list_projects')).length);
   writeFileSync(join(folder, 'cloud-session.json'), JSON.stringify({ pid: process.pid }));
   assert.throws(() => resolveLibraryFolder(undefined, base), /SQLite/);
@@ -879,4 +887,29 @@ test('a live MCP client must reread restored notes before editing', async (t) =>
   const current = await call('read_note', ref);
   assert.ok(current.revision > before.revision);
   assert.equal(current.markdown, note.markdown);
+});
+
+test('scoped clients cannot follow the default project into a different restored library', async (t) => {
+  const { desktop, connect } = setup(t);
+  const folder = mkdtempSync(join(tmpdir(), 'feder-replacement-'));
+  const replacement = openLibrary(folder);
+  t.after(() => {
+    replacement.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  replacement.createNote('default', 'Private', 'Private');
+  const projectId = desktop.publicProjectId('default');
+  const call = await connect(undefined, { FEDER_ALLOWED_PROJECTS: projectId });
+  assert.ok((await call('list_notes', { projectId })).length);
+  const backup = await replacement.exportLibrary(folder);
+  await desktop.restoreLibrary(backup);
+  await assert.rejects(call('list_notes', { projectId }), /PROJECT_NOT_FOUND/);
+  await assert.rejects(
+    call('create_note', { projectId, title: 'Forbidden', markdown: 'Forbidden' }),
+    /PROJECT_NOT_FOUND/,
+  );
+  assert.equal(
+    desktop.listNotes('default').some((n) => n.title === 'Forbidden'),
+    false,
+  );
 });
