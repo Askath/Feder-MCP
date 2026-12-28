@@ -888,3 +888,28 @@ test('a live MCP client must reread restored notes before editing', async (t) =>
   assert.ok(current.revision > before.revision);
   assert.equal(current.markdown, note.markdown);
 });
+
+test('scoped clients cannot follow the default project into a different restored library', async (t) => {
+  const { desktop, connect } = setup(t);
+  const folder = mkdtempSync(join(tmpdir(), 'feder-replacement-'));
+  const replacement = openLibrary(folder);
+  t.after(() => {
+    replacement.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  replacement.createNote('default', 'Private', 'Private');
+  const projectId = desktop.publicProjectId('default');
+  const call = await connect(undefined, { FEDER_ALLOWED_PROJECTS: projectId });
+  assert.ok((await call('list_notes', { projectId })).length);
+  const backup = await replacement.exportLibrary(folder);
+  await desktop.restoreLibrary(backup);
+  await assert.rejects(call('list_notes', { projectId }), /PROJECT_NOT_FOUND/);
+  await assert.rejects(
+    call('create_note', { projectId, title: 'Forbidden', markdown: 'Forbidden' }),
+    /PROJECT_NOT_FOUND/,
+  );
+  assert.equal(
+    desktop.listNotes('default').some((n) => n.title === 'Forbidden'),
+    false,
+  );
+});

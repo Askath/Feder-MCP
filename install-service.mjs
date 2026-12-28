@@ -3,7 +3,7 @@ import { existsSync, writeFileSync, mkdtempSync, renameSync, rmSync } from 'node
 import { join } from 'node:path';
 
 // Consume a fixed upstream snapshot. Never run install hooks from the desktop repo.
-const revision = '3615c950a0b375a157d1e74715993312b8bd90a1';
+const revision = '42fa420b0d8f3ce3c0885022b79fa417772b03fd';
 process.chdir(import.meta.dirname);
 if (existsSync('service') && !existsSync('service/.feder-generated')) {
   throw Error('Move the existing service directory aside before installing.');
