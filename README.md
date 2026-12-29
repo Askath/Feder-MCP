@@ -1,8 +1,35 @@
 # MCP server and agent skills
 
-Connect a coding agent to your local Feder library through the Model Context
-Protocol (MCP). You can look up a note by ID, compare decisions across projects
-or review a plan in Feder while your agent updates it.
+## Connect to a PostgreSQL library
+
+Feder-MCP uses the same HTTP API as the desktop app. Use a server that supports
+`publicProjects` and `publicExplorer`. Give the agent a separate bearer token
+in the API's `FEDER_GRANTS` with only the required internal project IDs.
+Store the matching token in a private file readable only by your account.
+
+From the [Feder-MCP](https://github.com/Askath/Feder-MCP) checkout, use Node.js
+24.12+ and pnpm to install dependencies and shared validation code. For a local API, run
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run install:service
+codex mcp add feder --env FEDER_LIBRARY_URL=http://127.0.0.1:3131 \
+  --env FEDER_TOKEN_FILE="$HOME/.config/feder-mcp/token" \
+  -- "$(command -v node)" "$PWD/mcp/server.mts"
+```
+
+Use HTTPS outside loopback. Restart the agent and check `list_projects`.
+The URL stays fixed when the desktop connection changes. Authentication and
+connection failures never switch to SQLite. Do not pass a library folder.
+
+For extra tool restrictions, set `FEDER_READ_ONLY=1` or set `FEDER_ALLOWED_PROJECTS`
+to comma-separated public project IDs copied from Feder. These options cannot
+expand the API token's permissions. Only connect trusted clients.
+
+## Legacy SQLite setup
+
+The following local library instructions apply to older desktop versions only.
+After a one-time import, edits to SQLite do not reach PostgreSQL.
 
 **Connect only trusted clients.** By default the server can read and write every project in the selected library. Restrict its tool access with `FEDER_ALLOWED_PROJECTS` (comma-separated public project IDs) and/or `FEDER_READ_ONLY=1`. For example:
 

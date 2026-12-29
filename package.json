@@ -6,7 +6,7 @@
   },
   "scripts": {
     "install:service": "node install-service.mjs",
-    "test": "tsc -p mcp && node --test mcp/server.test.mjs"
+    "test": "tsc -p mcp && node --test mcp/server.test.mjs mcp/http.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
