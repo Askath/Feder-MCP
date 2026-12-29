@@ -5,7 +5,7 @@ import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
-import { openLibrary } from '../service/electron/storage/notes.cjs';
+import { configuredHttp } from './http-library.mts';
 import { validateImage } from '../service/electron/storage/image-validation.cjs';
 import { withIdentity } from '../service/electron/storage/identity.cjs';
 import type { Note, NoteSummary } from '../service/shared/desktop-api.ts';
@@ -21,8 +21,17 @@ if (mode !== undefined && mode !== '0' && mode !== '1')
 const readOnly = mode === '1';
 const fileRoots = attachmentRoots(process.env['FEDER_ATTACHMENT_ROOTS']);
 const explicit = process.argv[2];
-const libraryFolder = resolveLibraryFolder(explicit);
-const library = openLibrary(libraryFolder, { readOnly });
+const remote = configuredHttp(explicit, allowed);
+const libraryFolder = remote ? '' : resolveLibraryFolder(explicit);
+const sqlite = remote
+  ? undefined
+  : (await import('../service/electron/storage/notes.cjs')).openLibrary(libraryFolder, {
+      readOnly,
+    });
+function local() {
+  if (!sqlite) throw Error('Local library unavailable');
+  return sqlite;
+}
 const sessionId = randomUUID();
 const server = new McpServer({ name: 'feder', version: '1.0.0' }, { maxToolInputElements: 512 });
 const scope = { projectId: z.string().regex(/^p[a-f0-9]{12}$/) };
@@ -72,10 +81,10 @@ function canAccess(projectId: string) {
 }
 function resolveProject(projectId: string) {
   if (!canAccess(projectId)) throw Error('SCOPE_DENIED: Project is not authorized');
-  return library.resolveProject(projectId);
+  return local().resolveProject(projectId);
 }
 function resolveNote(projectId: string, noteId: string) {
-  return library.resolveNote(projectId, noteId);
+  return local().resolveNote(projectId, noteId);
 }
 
 // Translate expected storage errors once at the protocol boundary. Unclassified
@@ -83,7 +92,7 @@ function resolveNote(projectId: string, noteId: string) {
 function toolError(error: unknown): CallToolResult {
   const raw = error instanceof Error ? error.message : '';
   const known =
-    /^(LOCAL_LIBRARY_REQUIRED|SCOPE_DENIED|REVISION_CONFLICT|INVALID_PATCH|AMBIGUOUS_MATCH|IMAGE_NOT_FOUND|INVALID_IMAGE|INVALID_IMAGE_INPUT|FILE_ACCESS_DENIED|PAGINATION_CHANGED): (.+)$/.exec(
+    /^(SERVER_UNAVAILABLE|AUTH_DENIED|REQUEST_REJECTED|LOCAL_LIBRARY_REQUIRED|SCOPE_DENIED|REVISION_CONFLICT|INVALID_WORKFLOW|INVALID_PATCH|AMBIGUOUS_MATCH|IMAGE_NOT_FOUND|INVALID_IMAGE|INVALID_IMAGE_INPUT|FILE_ACCESS_DENIED|PAGINATION_CHANGED): (.+)$/.exec(
       raw,
     );
   let code = known?.[1] ?? 'INTERNAL_ERROR';
@@ -133,15 +142,14 @@ function registerTool<Input extends z.ZodRawShape, Output extends z.ZodRawShape 
     { ...config, inputSchema },
     async (args) => {
       try {
-        if (explicit === undefined) requireLocalProfile(libraryFolder);
+        if (!remote && explicit === undefined) requireLocalProfile(libraryFolder);
         if (readOnly && config.annotations.readOnlyHint !== true)
           throw Error('SCOPE_DENIED: Read-only connection');
         // A restored library can reuse internal IDs. Resolve access and perform
         // SQL in one snapshot. File tools defer their I/O until after commit.
-        const result = library.transaction(
-          () => handler(args),
-          config.annotations.readOnlyHint !== true,
-        );
+        const result = remote
+          ? handler(args)
+          : local().transaction(() => handler(args), config.annotations.readOnlyHint !== true);
         return typeof result === 'function' ? await result() : result;
       } catch (error) {
         return toolError(error);
@@ -151,8 +159,8 @@ function registerTool<Input extends z.ZodRawShape, Output extends z.ZodRawShape 
 }
 function summary(note: NoteSummary) {
   return {
-    projectId: library.publicProjectId(note.projectId),
-    noteId: library.publicNoteId(note.id),
+    projectId: local().publicProjectId(note.projectId),
+    noteId: local().publicNoteId(note.id),
     ...fields(note),
   };
 }
@@ -178,9 +186,13 @@ registerTool(
     inputSchema: { containingNoteId: reference.noteId.optional() },
   },
   ({ containingNoteId }) =>
-    response(
-      library.listPublicProjects(containingNoteId).filter((p) => canAccess(String(p['projectId']))),
-    ),
+    remote
+      ? async () => response(await remote.listProjects(containingNoteId))
+      : response(
+          local()
+            .listPublicProjects(containingNoteId)
+            .filter((p) => canAccess(String(p['projectId']))),
+        ),
 );
 registerTool(
   'list_notes',
@@ -191,7 +203,9 @@ registerTool(
     outputSchema: { items: z.array(summarySchema) },
   },
   ({ projectId, limit, offset }) =>
-    response([...library.publicNotes(resolveProject(projectId), '', '', { limit, offset })]),
+    remote
+      ? async () => response((await remote.search([projectId], { limit, offset }, false)).notes)
+      : response([...local().publicNotes(resolveProject(projectId), '', '', { limit, offset })]),
 );
 registerTool(
   'search_notes',
@@ -203,7 +217,10 @@ registerTool(
     inputSchema: { ...scope, query: z.string().trim().min(1), ...page },
   },
   ({ projectId, query, limit, offset }) =>
-    response([...library.publicNotes(resolveProject(projectId), query, '', { limit, offset })]),
+    remote
+      ? async () =>
+          response((await remote.search([projectId], { query, limit, offset }, false)).notes)
+      : response([...local().publicNotes(resolveProject(projectId), query, '', { limit, offset })]),
 );
 
 registerTool(
@@ -227,8 +244,11 @@ registerTool(
     },
   },
   ({ projectIds, query, tag, limit, offset, snapshot }) => {
+    if (remote)
+      return async () =>
+        response(await remote.search(projectIds, { query, tag, limit, offset, snapshot }));
     const projectScope = [...new Set(projectIds)];
-    const version = library.libraryVersion();
+    const version = local().libraryVersion();
     const token = createHash('sha256')
       .update(JSON.stringify([sessionId, version, projectScope, query ?? null, tag ?? null]))
       .digest('hex');
@@ -238,7 +258,7 @@ registerTool(
     const projects = projectScope.map((id) => resolveProject(id));
     const notes: ReturnType<typeof summary>[] = [];
     function finish(nextOffset: number | null) {
-      if (library.libraryVersion() !== version)
+      if (local().libraryVersion() !== version)
         throw Error('PAGINATION_CHANGED: Library changed; restart from offset 0');
       return response({ notes, nextOffset, snapshot: token });
     }
@@ -247,13 +267,13 @@ registerTool(
       // Count only when continuing across projects; do not generate excerpts
       // for earlier pages or even open their Markdown bodies.
       if (skip > 0) {
-        const count = library.countPublicNotes(project, query, tag);
+        const count = local().countPublicNotes(project, query, tag);
         if (skip >= count) {
           skip -= count;
           continue;
         }
       }
-      for (const note of library.publicNotes(project, query, tag, {
+      for (const note of local().publicNotes(project, query, tag, {
         limit: limit - notes.length + 1,
         offset: skip,
       })) {
@@ -274,7 +294,8 @@ registerTool(
     inputSchema: scope,
   },
   ({ projectId }) => {
-    return response(library.listPublicTags(resolveProject(projectId)));
+    if (remote) return async () => response(await remote.tags(projectId));
+    return response(local().listPublicTags(resolveProject(projectId)));
   },
 );
 registerTool(
@@ -287,8 +308,9 @@ registerTool(
     inputSchema: reference,
   },
   ({ projectId, noteId }) => {
+    if (remote) return async () => response(await remote.read({ projectId, noteId }));
     const project = resolveProject(projectId);
-    return full(library.readNote(project, resolveNote(project, noteId)));
+    return full(local().readNote(project, resolveNote(project, noteId)));
   },
 );
 registerTool(
@@ -296,11 +318,23 @@ registerTool(
   {
     annotations: writeHints,
     outputSchema: noteSchema,
-    description: 'Create a new note with fresh IDs. Use read_template for a plan body.',
-    inputSchema: { ...scope, title: z.string().trim().min(1), markdown: z.string() },
+    description:
+      'Create a note with fresh IDs. For Codebase exploration or Implementation plan, supply workflow and body only. This adds status:draft. Always use a separate Implementation plan for code changes.',
+    inputSchema: {
+      ...scope,
+      title: z.string().trim().min(1),
+      markdown: z.string(),
+      workflow: z.enum(['code_exploration', 'implementation_plan']).optional(),
+    },
   },
-  ({ projectId, title, markdown }) => {
-    return full(library.createNote(resolveProject(projectId), title, markdown));
+  ({ projectId, title, markdown, workflow }) => {
+    if (workflow) {
+      if (/^\uFEFF?---[ \t]*\r?\n/.test(markdown))
+        throw Error('INVALID_WORKFLOW: Supply the Markdown body without front matter.');
+      markdown = `---\nshow_template_in_explorer: ${workflow}\ntags: ["status:draft"]\n---\n\n${markdown}`;
+    }
+    if (remote) return async () => response(await remote.create(projectId, title, markdown));
+    return full(local().createNote(resolveProject(projectId), title, markdown));
   },
 );
 registerTool(
@@ -317,9 +351,12 @@ registerTool(
     },
   },
   ({ projectId, noteId, expectedRevision, markdown }) => {
+    if (remote)
+      return async () =>
+        response(await remote.save({ projectId, noteId, expectedRevision }, { markdown }));
     const project = resolveProject(projectId);
     return full(
-      library.saveNote({
+      local().saveNote({
         projectId: project,
         noteId: resolveNote(project, noteId),
         expectedRevision,
@@ -338,11 +375,12 @@ registerTool(
     inputSchema: scope,
   },
   ({ projectId }) => {
+    if (remote) return async () => response(await remote.templates(projectId));
     resolveProject(projectId);
     return response(
-      library
+      local()
         .listTemplates()
-        .filter((note) => canAccess(library.publicProjectId(note.projectId)))
+        .filter((note) => canAccess(local().publicProjectId(note.projectId)))
         .map(summary),
     );
   },
@@ -357,9 +395,10 @@ registerTool(
     inputSchema: reference,
   },
   ({ projectId, noteId }) => {
+    if (remote) return async () => response(await remote.read({ projectId, noteId }, true));
     const project = resolveProject(projectId);
     const id = resolveNote(project, noteId);
-    return full(library.readTemplateNote(id));
+    return full(local().readTemplateNote(id));
   },
 );
 const name = z.string().trim().min(1);
@@ -375,9 +414,10 @@ registerTool(
     inputSchema: { name },
   },
   ({ name }) => {
+    if (remote) return async () => response(await remote.createProject(name));
     if (allowed) throw Error('SCOPE_DENIED: Scoped connection cannot create projects');
-    const project = library.createProject(name, { activate: false });
-    return response({ name: project.name, projectId: library.publicProjectId(project.id) });
+    const project = local().createProject(name, { activate: false });
+    return response({ name: project.name, projectId: local().publicProjectId(project.id) });
   },
 );
 registerTool(
@@ -388,7 +428,10 @@ registerTool(
     description: 'List folder IDs, names and parent IDs. The project root is null.',
     inputSchema: scope,
   },
-  ({ projectId }) => response(library.listFolders(resolveProject(projectId))),
+  ({ projectId }) =>
+    remote
+      ? async () => response(await remote.folders(projectId))
+      : response(local().listFolders(resolveProject(projectId))),
 );
 registerTool(
   'create_folder',
@@ -399,7 +442,9 @@ registerTool(
     inputSchema: { ...scope, name, parentId: folder.optional() },
   },
   ({ projectId, name, parentId }) => {
-    return response(library.createFolder(resolveProject(projectId), name, parentId ?? null));
+    if (remote)
+      return async () => response(await remote.createFolder(projectId, name, parentId ?? null));
+    return response(local().createFolder(resolveProject(projectId), name, parentId ?? null));
   },
 );
 registerTool(
@@ -412,8 +457,13 @@ registerTool(
     inputSchema: { ...edit, fromFolderId: folder, folderId: folder },
   },
   ({ projectId, noteId, expectedRevision, fromFolderId, folderId }) => {
+    if (remote)
+      return async () =>
+        response(
+          await remote.move({ projectId, noteId, expectedRevision }, folderId, fromFolderId),
+        );
     const project = resolveProject(projectId);
-    const moved = library.moveNote(project, resolveNote(project, noteId), folderId, {
+    const moved = local().moveNote(project, resolveNote(project, noteId), folderId, {
       expectedRevision,
       fromFolderId,
     });
@@ -430,9 +480,12 @@ registerTool(
     inputSchema: { ...edit, title: name },
   },
   ({ projectId, noteId, title, expectedRevision }) => {
+    if (remote)
+      return async () =>
+        response(await remote.save({ projectId, noteId, expectedRevision }, { title }));
     const project = resolveProject(projectId);
     return full(
-      library.saveNote({
+      local().saveNote({
         projectId: project,
         noteId: resolveNote(project, noteId),
         title,
@@ -447,7 +500,7 @@ registerTool(
     annotations: destructiveHints,
     outputSchema: noteSchema,
     description:
-      'Replace one or more unique literal Markdown passages atomically at the last read revision. Use either find/replacement or an edits array, not both.',
+      'Replace one or more unique literal Markdown passages atomically at the last read revision. Use either find/replacement or an edits array, not both. Replace the YAML status with status:in-progress before work and status:done with verified findings or plan outcome.',
     inputSchema: {
       ...edit,
       find: z.string().min(1).optional(),
@@ -460,30 +513,39 @@ registerTool(
     },
   },
   ({ projectId, noteId, expectedRevision, find, replacement, edits }) => {
+    function patch(note: { revision: number; markdown: string }) {
+      if (note.revision !== expectedRevision)
+        throw Error('REVISION_CONFLICT: Note revision conflict');
+      if (
+        edits
+          ? find !== undefined || replacement !== undefined
+          : find === undefined || replacement === undefined
+      )
+        throw Error('INVALID_PATCH: Supply either edits or find/replacement');
+      let markdown = note.markdown;
+      for (const patch of edits ?? [{ find: find!, replacement: replacement! }]) {
+        const index = markdown.indexOf(patch.find);
+        if (index < 0 || index !== markdown.lastIndexOf(patch.find))
+          throw Error('AMBIGUOUS_MATCH: Expected a unique literal match');
+        markdown = markdown.replace(patch.find, () => patch.replacement);
+      }
+      // A targeted patch promises exactly the requested replacements. Reject
+      // candidates whose identity repair would modify other text or undo an edit.
+      if (!remote && withIdentity(markdown, projectId, noteId) !== markdown)
+        throw Error('INVALID_PATCH: Preserve the managed identity and valid front matter');
+      return markdown;
+    }
+    if (remote)
+      return async () => {
+        const ref = { projectId, noteId, expectedRevision };
+        const markdown = patch(await remote.read(ref));
+        return response(await remote.save(ref, { markdown }, true));
+      };
     const project = resolveProject(projectId);
     const id = resolveNote(project, noteId);
-    const note = library.readNote(project, id);
-    if (note.revision !== expectedRevision)
-      throw Error('REVISION_CONFLICT: Note revision conflict');
-    if (
-      edits
-        ? find !== undefined || replacement !== undefined
-        : find === undefined || replacement === undefined
-    )
-      throw Error('INVALID_PATCH: Supply either edits or find/replacement');
-    let markdown = note.markdown;
-    for (const patch of edits ?? [{ find: find!, replacement: replacement! }]) {
-      const index = markdown.indexOf(patch.find);
-      if (index < 0 || index !== markdown.lastIndexOf(patch.find))
-        throw Error('AMBIGUOUS_MATCH: Expected a unique literal match');
-      markdown = markdown.replace(patch.find, () => patch.replacement);
-    }
-    // A targeted patch promises exactly the requested replacements. Reject
-    // candidates whose identity repair would modify other text or undo an edit.
-    if (withIdentity(markdown, projectId, noteId) !== markdown)
-      throw Error('INVALID_PATCH: Preserve the managed identity and valid front matter');
+    const markdown = patch(local().readNote(project, id));
     return full(
-      library.saveNote({
+      local().saveNote({
         projectId: project,
         noteId: id,
         expectedRevision,
@@ -500,9 +562,10 @@ registerTool(
     inputSchema: { ...reference, imageId: z.uuid() },
   },
   ({ projectId, noteId, imageId }) => {
-    const project = resolveProject(projectId);
-    // The ownership check runs synchronously before readImage awaits disk I/O.
-    const pending = library.readImage(project, resolveNote(project, noteId), imageId);
+    const project = remote ? projectId : resolveProject(projectId);
+    const pending = remote
+      ? remote.image({ projectId, noteId }, imageId)
+      : local().readImage(project, resolveNote(project, noteId), imageId);
     return async () => {
       const image = await pending;
       if (!image) throw Error('IMAGE_NOT_FOUND: Image not found in note');
@@ -538,8 +601,9 @@ registerTool(
     },
   },
   ({ projectId, noteId, expectedRevision, alt, data, filePath }) => {
-    const project = resolveProject(projectId);
-    const id = resolveNote(project, noteId);
+    const project = remote ? projectId : resolveProject(projectId);
+    const id = remote ? noteId : resolveNote(project, noteId);
+    if (!canAccess(projectId)) throw Error('SCOPE_DENIED: Project is not authorized');
     return async () => {
       if ((data === undefined) === (filePath === undefined))
         throw Error('INVALID_IMAGE_INPUT: Supply exactly one of data or filePath');
@@ -555,19 +619,19 @@ registerTool(
           'INVALID_IMAGE: Expected a valid PNG or JPEG image within size and dimension limits',
         );
       }
-      if (explicit === undefined) requireLocalProfile(libraryFolder);
-      const saved = await library.appendImage(
-        project,
-        id,
-        expectedRevision,
-        bytes,
-        mime,
-        alt.replace(/[\\[\]]/g, '\\$&'),
-        { projectId, noteId },
-      );
+      if (!remote && explicit === undefined) requireLocalProfile(libraryFolder);
+      const escaped = alt.replace(/[\\[\]]/g, '\\$&');
+      if (remote)
+        return response(
+          await remote.attach({ projectId, noteId, expectedRevision }, bytes, escaped),
+        );
+      const saved = await local().appendImage(project, id, expectedRevision, bytes, mime, escaped, {
+        projectId,
+        noteId,
+      });
       return response({ projectId, noteId, ...fields(saved), markdown: saved.markdown });
     };
   },
 );
-server.server.onclose = () => library.close();
+server.server.onclose = () => sqlite?.close();
 await server.connect(new StdioServerTransport());
