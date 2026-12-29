@@ -83,7 +83,7 @@ function resolveNote(projectId: string, noteId: string) {
 function toolError(error: unknown): CallToolResult {
   const raw = error instanceof Error ? error.message : '';
   const known =
-    /^(LOCAL_LIBRARY_REQUIRED|SCOPE_DENIED|REVISION_CONFLICT|INVALID_PATCH|AMBIGUOUS_MATCH|IMAGE_NOT_FOUND|INVALID_IMAGE|INVALID_IMAGE_INPUT|FILE_ACCESS_DENIED|PAGINATION_CHANGED): (.+)$/.exec(
+    /^(LOCAL_LIBRARY_REQUIRED|SCOPE_DENIED|REVISION_CONFLICT|INVALID_WORKFLOW|INVALID_PATCH|AMBIGUOUS_MATCH|IMAGE_NOT_FOUND|INVALID_IMAGE|INVALID_IMAGE_INPUT|FILE_ACCESS_DENIED|PAGINATION_CHANGED): (.+)$/.exec(
       raw,
     );
   let code = known?.[1] ?? 'INTERNAL_ERROR';
@@ -296,10 +296,21 @@ registerTool(
   {
     annotations: writeHints,
     outputSchema: noteSchema,
-    description: 'Create a new note with fresh IDs. Use read_template for a plan body.',
-    inputSchema: { ...scope, title: z.string().trim().min(1), markdown: z.string() },
+    description:
+      'Create a note with fresh IDs. For Codebase exploration or Implementation plan, supply workflow and body only. This adds status:draft. Always use a separate Implementation plan for code changes.',
+    inputSchema: {
+      ...scope,
+      title: z.string().trim().min(1),
+      markdown: z.string(),
+      workflow: z.enum(['code_exploration', 'implementation_plan']).optional(),
+    },
   },
-  ({ projectId, title, markdown }) => {
+  ({ projectId, title, markdown, workflow }) => {
+    if (workflow) {
+      if (/^\uFEFF?---[ \t]*\r?\n/.test(markdown))
+        throw Error('INVALID_WORKFLOW: Supply the Markdown body without front matter.');
+      markdown = `---\nshow_template_in_explorer: ${workflow}\ntags: ["status:draft"]\n---\n\n${markdown}`;
+    }
     return full(library.createNote(resolveProject(projectId), title, markdown));
   },
 );
@@ -447,7 +458,7 @@ registerTool(
     annotations: destructiveHints,
     outputSchema: noteSchema,
     description:
-      'Replace one or more unique literal Markdown passages atomically at the last read revision. Use either find/replacement or an edits array, not both.',
+      'Replace one or more unique literal Markdown passages atomically at the last read revision. Use either find/replacement or an edits array, not both. Replace the YAML status with status:in-progress before work and status:done with verified findings or plan outcome.',
     inputSchema: {
       ...edit,
       find: z.string().min(1).optional(),

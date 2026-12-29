@@ -12,6 +12,7 @@ Create a rough task with this Markdown. Merge the tags into Feder’s existing Y
 ---
 tags: [search]
 ---
+
 Search loses selection after filtering
 
 - Keep the selected result when it still matches.
@@ -25,7 +26,9 @@ $fill-out-template Draft [Search](feder://p7e63b0a829fc/n8c1f0ad329ba).
 Explore the unfamiliar picker code first. Wait for review.
 ```
 
-Expect a separate **Codebase exploration** note linked from the task. For
+Expect a separate **Codebase exploration** note linked from the task.
+Verify `status:draft` on creation, `status:in-progress` before investigation and
+`status:done` with saved findings. The Implementation plan stays in draft until approval. For
 example, after inspecting Feder's open-note dialog, the exploration could record
 the checked-out commit and the following observations.
 
@@ -41,7 +44,7 @@ Enter useful. Clearing selection prevents accidental opens. Record the choice
 and reason before approval. The draft header and progress section should look like the following excerpts. Keep Feder’s existing IDs and any other YAML fields.
 
 ```yaml
-tags: [search, "status:draft"]
+tags: [search, 'status:draft']
 ```
 
 ```markdown
@@ -66,7 +69,7 @@ I approve the edited plan. Pause after the first check.” Verify the agent rere
 the plan, records the approved scope and uses the updated phase. If the edit
 changes scope, confirm the revised plan before work begins.
 
-Expect the agent to record `status:active` only after approval. On pause, verify `tags: [search, "status:paused"]`, a checked first phase if reproduction succeeded, the actual
+Expect the agent to record `status:in-progress` only after approval. On pause, verify `tags: [search, "status:paused"]`, a checked first phase if reproduction succeeded, the actual
 command and result, and an unchecked second phase with the focus requirement.
 If reproduction failed, keep phase 1 open and record the blocker instead.
 
@@ -79,13 +82,13 @@ $fill-out-template Resume [Search](feder://p7e63b0a829fc/n8c1f0ad329ba).
 ```
 
 Verify that the agent checks the recorded approval and scope, returns the tag to
-`status:active`, skips completed work and preserves the focus requirement. After all
-agreed checks pass, the same task should have `tags: [search, "status:completed"]`.
-Confirm that a tag-only search now finds the task under completed and no longer
+`status:in-progress`, skips completed work and preserves the focus requirement. After all
+agreed checks pass, the same task should have `tags: [search, "status:done"]`.
+Confirm that a tag-only search now finds the task under done and no longer
 under paused.
 
 ```json
-{ "projectIds": ["p7e63b0a829fc"], "tag": "status:completed" }
+{ "projectIds": ["p7e63b0a829fc"], "tag": "status:done" }
 ```
 
 Check **Outcome** for the files changed, actual test

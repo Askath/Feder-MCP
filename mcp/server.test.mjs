@@ -150,12 +150,25 @@ test('a plan survives concurrent desktop edits and an agent restart', async (t) 
   assert.deepEqual(await call('read_note', { projectId, noteId: context.noteId }), context);
 });
 
+test('creates a draft Implementation plan from a body without duplicate YAML', async (t) => {
+  const { project, connect } = setup(t);
+  const agent = await connect();
+  const { projectId } = (await agent('list_projects')).find((p) => p.name === project.name);
+  const create = (markdown) =>
+    agent('create_note', { projectId, workflow: 'implementation_plan', title: 'Plan', markdown });
+  await assert.rejects(create('---\ntags: [search]\n---\nBody'), /INVALID_WORKFLOW/);
+  const plan = await create('## Requirements');
+  assert.deepEqual(plan.tags, ['status:draft']);
+  assert.match(plan.markdown, /^show_template_in_explorer: implementation_plan$/m);
+  assert.match(plan.markdown, /## Requirements$/);
+});
+
 test('fill-out-template can resume a reviewed search plan by reference alone', async (t) => {
   const skill = readFileSync('.agents/skills/fill-out-template/SKILL.md', 'utf8');
   const metadata = parse(skill.split('---')[1]);
   assert.equal(metadata.name, 'fill-out-template');
   assert.ok(metadata.description);
-  for (const state of ['draft', 'active', 'paused', 'abandoned', 'completed']) {
+  for (const state of ['draft', 'in-progress', 'paused', 'abandoned', 'done']) {
     assert.ok(skill.includes('status:' + state), state);
   }
   const { desktop, project, connect } = setup(t);
@@ -178,10 +191,36 @@ test('fill-out-template can resume a reviewed search plan by reference alone', a
   );
   const ref = { projectId, noteId: rough.noteId };
   const context = await agent('read_note', { projectId, noteId: bug.noteId });
-  const findings = await create(
-    'Codebase exploration — Search',
-    '## Source\nopen-note-dialog.ts\n' + context.markdown + '\nSelection uses requestedIndex.',
-  );
+  const research = await agent('create_note', {
+    projectId,
+    workflow: 'code_exploration',
+    title: 'Codebase exploration — Search',
+    markdown: '## Source\nopen-note-dialog.ts',
+  });
+  assert.deepEqual(research.tags, ['status:draft']);
+  assert.match(research.markdown, /^show_template_in_explorer: code_exploration$/m);
+  const researchRef = { projectId, noteId: research.noteId };
+  const working = await agent('patch_note', {
+    ...researchRef,
+    expectedRevision: research.revision,
+    find: 'tags: ["status:draft"]',
+    replacement: 'tags: ["status:in-progress"]',
+  });
+  assert.deepEqual(working.tags, ['status:in-progress']);
+  const findings = await agent('patch_note', {
+    ...researchRef,
+    expectedRevision: working.revision,
+    edits: [
+      { find: 'tags: ["status:in-progress"]', replacement: 'tags: ["status:done"]' },
+      {
+        find: 'open-note-dialog.ts',
+        replacement: 'open-note-dialog.ts\nSelection uses requestedIndex.',
+      },
+    ],
+  });
+  assert.deepEqual(findings.tags, ['status:done']);
+  assert.deepEqual(await template('Codebase exploration'), exploration);
+  assert.equal(context.markdown, bug.markdown);
   const draft =
     rough.markdown.replace('tags: [search]', 'tags: [search, "status:draft"]') +
     `\n\n## Related notes\n[Exploration](feder://${projectId}/${findings.noteId})\n\n` +
@@ -206,25 +245,25 @@ test('fill-out-template can resume a reviewed search plan by reference alone', a
     agent,
     approved,
     approved.markdown
-      .replace('status:draft', 'status:active')
+      .replace('status:draft', 'status:in-progress')
       .replace(
         'Approval and agreed scope',
         `Approved revision ${approved.revision} — retain selection and focus`,
       ),
   );
-  assert.deepEqual(active.tags, ['search', 'status:active']);
+  assert.deepEqual(active.tags, ['search', 'status:in-progress']);
   await save(
     agent,
     active,
     active.markdown
-      .replace('status:active', 'status:paused')
+      .replace('status:in-progress', 'status:paused')
       .replace('- [ ] **Phase 1**', '- [x] **Phase 1** Selection test passed.'),
   );
   const fresh = await connect();
   const byTag = async (tag) =>
     (await fresh('search_library', { projectIds: [projectId], tag })).notes.map((n) => n.noteId);
   assert.deepEqual(await byTag('status:paused'), [ref.noteId]);
-  assert.deepEqual(await byTag('status:active'), []);
+  assert.deepEqual(await byTag('status:in-progress'), []);
   const paused = await fresh('read_note', ref);
   assert.deepEqual(paused.tags, ['search', 'status:paused']);
   const next = paused.markdown.split('\n').find((line) => line.startsWith('- [ ] **Phase'));
@@ -232,22 +271,22 @@ test('fill-out-template can resume a reviewed search plan by reference alone', a
   const resumed = await save(
     fresh,
     paused,
-    paused.markdown.replace('status:paused', 'status:active'),
+    paused.markdown.replace('status:paused', 'status:in-progress'),
   );
   const done = await save(
     fresh,
     resumed,
     resumed.markdown
-      .replace('status:active', 'status:completed')
+      .replace('status:in-progress', 'status:done')
       .replace(next, next.replace('[ ]', '[x]')) +
       '\n## Outcome\nSelection retained. Focus check passed. No deviations or remaining work.',
   );
-  assert.deepEqual(done.tags, ['search', 'status:completed']);
+  assert.deepEqual(done.tags, ['search', 'status:done']);
   assert.deepEqual(await byTag('status:paused'), []);
-  assert.deepEqual(await byTag('status:completed'), [ref.noteId]);
+  assert.deepEqual((await byTag('status:done')).sort(), [ref.noteId, findings.noteId].sort());
   assert.ok(
     done.markdown.startsWith(
-      rough.markdown.replace('tags: [search]', 'tags: [search, "status:completed"]'),
+      rough.markdown.replace('tags: [search]', 'tags: [search, "status:done"]'),
     ),
   );
   assert.ok(
