@@ -131,3 +131,40 @@ test(
     assert.equal((await call.raw('read_image', { ...ref, imageId })).content[0].data, data);
   },
 );
+
+test(
+  'reset invalidates the old scope and a fresh client can write',
+  { skip: !process.env.FEDER_CHECKOUT },
+  async (t) => {
+    const fixture = (await import(process.env.FEDER_CHECKOUT + '/backend/desktop-fixture.cjs'))
+      .default;
+    const cleanup = [];
+    t.after(async () => {
+      for (const close of cleanup.reverse()) await close();
+    });
+    const { url, token } = await fixture((fn) => cleanup.push(fn));
+    const env = { FEDER_LIBRARY_URL: url, FEDER_TOKEN: token };
+    const old = await connect(t, env);
+    const [{ projectId }] = (await old('list_projects')).items;
+    const api = async (method, args = []) =>
+      (
+        await (
+          await fetch(url + '/library', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + token },
+            body: JSON.stringify({ method, args }),
+          })
+        ).json()
+      ).result;
+    const { id } = await api('previewReset');
+    assert.equal(await api('resetLibrary', [id, 'DELETE LIBRARY']), true);
+    assert.ok((await old('create_note', { projectId, title: 'Stale', markdown: 'Stale' })).error);
+    const fresh = await connect(t, env);
+    const [p] = (await fresh('list_projects')).items;
+    assert.notEqual(p.projectId, projectId);
+    assert.ok(
+      (await fresh('create_note', { projectId: p.projectId, title: 'Fresh', markdown: 'Fresh' }))
+        .noteId,
+    );
+  },
+);

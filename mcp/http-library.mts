@@ -78,6 +78,7 @@ class HttpLibrary {
     this.token = token;
     this.allowed = allowed;
   }
+  private generation?: string;
   private readonly origin: string;
   private readonly token: string;
   private readonly allowed: Set<string> | undefined;
@@ -91,7 +92,11 @@ class HttpLibrary {
       res = await fetch(this.origin + '/library', {
         method: 'POST',
         redirect: 'error',
-        headers: { authorization: 'Bearer ' + this.token, 'content-type': 'application/json' },
+        headers: {
+          ...(this.generation ? { 'x-feder-generation': this.generation } : {}),
+          authorization: 'Bearer ' + this.token,
+          'content-type': 'application/json',
+        },
         body: JSON.stringify({ method, args }),
         signal: AbortSignal.timeout(30000),
       });
@@ -107,7 +112,10 @@ class HttpLibrary {
       );
     if (!res.ok) throw unavailable();
     try {
-      return schema.parse((await res.json()).result);
+      const body = await res.json();
+      if (method === 'publicProjects')
+        this.generation = z.string().uuid().optional().parse(body.generation);
+      return schema.parse(body.result);
     } catch {
       throw Error('SERVER_UNAVAILABLE: Invalid response from Feder. Verify server compatibility.');
     }
@@ -148,6 +156,7 @@ class HttpLibrary {
   }
   async createProject(name: string) {
     if (this.allowed) throw Error('SCOPE_DENIED: Scoped connection cannot create projects');
+    await this.projects();
     const created = await this.call(z.object({ id: z.string() }), 'createProject', name);
     const p = (await this.projects()).find((p) => p.id === created.id);
     if (!p) throw Error('Project not found');
